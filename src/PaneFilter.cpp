@@ -23,6 +23,8 @@ namespace
 		std::wstring MatchName;
 		std::wstring FullPath;
 		unsigned long long FileSize;
+		FILETIME CreationTime;
+		FILETIME LastAccessTime;
 		FILETIME LastWriteTime;
 		uintptr_t FileAttributes;
 		bool IsDirectory;
@@ -230,19 +232,24 @@ namespace
 	}
 
 
-	bool GetPanelItemName(HANDLE panel, size_t index, std::wstring& fileName, bool* selected = nullptr)
+	// command is FCTL_GETPANELITEM (index among all items) or FCTL_GETSELECTEDPANELITEM (index among
+	// the selected ones). The buffer is reused between calls to avoid an allocation per item.
+	bool GetPanelItemName(
+		HANDLE panel, size_t index, std::wstring& fileName, bool* selected = nullptr, FILE_CONTROL_COMMANDS command = FCTL_GETPANELITEM)
 	{
-		const intptr_t requiredSize = PsInfo.PanelControl(panel, FCTL_GETPANELITEM, index, nullptr);
+		const intptr_t requiredSize = PsInfo.PanelControl(panel, command, index, nullptr);
 		if (requiredSize <= 0)
 			return false;
 
-		std::vector<unsigned char> buffer(static_cast<size_t>(requiredSize));
+		static std::vector<unsigned char> buffer;
+		if (buffer.size() < static_cast<size_t>(requiredSize))
+			buffer.resize(static_cast<size_t>(requiredSize));
 		FarGetPluginPanelItem panelItemInfo{};
 		panelItemInfo.StructSize = sizeof(panelItemInfo);
 		panelItemInfo.Size = static_cast<size_t>(requiredSize);
 		panelItemInfo.Item = reinterpret_cast<PluginPanelItem*>(buffer.data());
 
-		if (!PsInfo.PanelControl(panel, FCTL_GETPANELITEM, index, &panelItemInfo))
+		if (!PsInfo.PanelControl(panel, command, index, &panelItemInfo))
 			return false;
 
 		if (!panelItemInfo.Item->FileName)
@@ -262,6 +269,28 @@ namespace
 		panelInfo.StructSize = sizeof(panelInfo);
 		if (!PsInfo.PanelControl(panel, FCTL_GETPANELINFO, 0, &panelInfo))
 			return;
+
+		// Fast path for the plugin's own panel: it shows exactly the filtered entries, so asking FAR for
+		// every item (two calls each, on every keystroke) is not needed. Clear the visible names and
+		// add back only the selected items. With nothing selected FAR returns the current item, which
+		// lacks PPIF_SELECTED and is skipped.
+		if (panel != PANEL_ACTIVE && panelInfo.ItemsNumber == state.FilteredIndices.size())
+		{
+			if (!state.SelectedNames.empty())
+			{
+				for (const size_t entryIndex : state.FilteredIndices)
+					state.SelectedNames.erase(state.Entries[entryIndex].Name);
+			}
+
+			for (size_t index = 0; index < panelInfo.SelectedItemsNumber; ++index)
+			{
+				std::wstring fileName;
+				bool selected = false;
+				if (GetPanelItemName(panel, index, fileName, &selected, FCTL_GETSELECTEDPANELITEM) && selected && fileName != L"..")
+					state.SelectedNames.insert(fileName);
+			}
+			return;
+		}
 
 		for (size_t index = 0; index < panelInfo.ItemsNumber; ++index)
 		{
@@ -456,6 +485,8 @@ namespace
 			entry.MatchName = match::FoldForMatch(entry.Name);
 			entry.FullPath = JoinPath(directory, entry.Name);
 			entry.FileSize = (static_cast<unsigned long long>(findData.nFileSizeHigh) << 32) | findData.nFileSizeLow;
+			entry.CreationTime = findData.ftCreationTime;
+			entry.LastAccessTime = findData.ftLastAccessTime;
 			entry.LastWriteTime = findData.ftLastWriteTime;
 			entry.FileAttributes = findData.dwFileAttributes;
 			entry.IsDirectory = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -659,6 +690,10 @@ namespace
 		const bool altPressed = (key.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
 		const bool altGrPressed = ctrlPressed && altPressed;
 
+		// Gray + and - are left to FAR, which selects and deselects groups of files with them.
+		if (!altPressed && (key.wVirtualKeyCode == VK_ADD || key.wVirtualKeyCode == VK_SUBTRACT))
+			return false;
+
 		if (!ctrlPressed && key.wVirtualKeyCode == VK_MULTIPLY)
 		{
 			ch = L'*';
@@ -817,7 +852,12 @@ extern "C" intptr_t WINAPI GetFindDataW(GetFindDataInfo* findDataInfo)
 		const SourceEntry& entry = state->Entries[state->FilteredIndices[visibleIndex]];
 		items[visibleIndex].FileName = entry.Name.c_str();
 		items[visibleIndex].FileSize = entry.FileSize;
+		// All times are needed: the panel inherits the real panel's sort mode, which may be by creation
+		// or access time. FindFirstFile has no change time, so the write time stands in for it.
+		items[visibleIndex].CreationTime = entry.CreationTime;
+		items[visibleIndex].LastAccessTime = entry.LastAccessTime;
 		items[visibleIndex].LastWriteTime = entry.LastWriteTime;
+		items[visibleIndex].ChangeTime = entry.LastWriteTime;
 		items[visibleIndex].FileAttributes = entry.FileAttributes;
 		if (ownUpdate && state->SelectedNames.count(entry.Name) != 0)
 			items[visibleIndex].Flags |= PPIF_SELECTED;
