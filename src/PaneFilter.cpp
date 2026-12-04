@@ -23,6 +23,8 @@ namespace
 		std::wstring MatchName;
 		std::wstring FullPath;
 		unsigned long long FileSize;
+		FILETIME CreationTime;
+		FILETIME LastAccessTime;
 		FILETIME LastWriteTime;
 		uintptr_t FileAttributes;
 		bool IsDirectory;
@@ -456,6 +458,8 @@ namespace
 			entry.MatchName = match::FoldForMatch(entry.Name);
 			entry.FullPath = JoinPath(directory, entry.Name);
 			entry.FileSize = (static_cast<unsigned long long>(findData.nFileSizeHigh) << 32) | findData.nFileSizeLow;
+			entry.CreationTime = findData.ftCreationTime;
+			entry.LastAccessTime = findData.ftLastAccessTime;
 			entry.LastWriteTime = findData.ftLastWriteTime;
 			entry.FileAttributes = findData.dwFileAttributes;
 			entry.IsDirectory = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -659,6 +663,10 @@ namespace
 		const bool altPressed = (key.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
 		const bool altGrPressed = ctrlPressed && altPressed;
 
+		// Gray + and - are left to FAR, which selects and deselects groups of files with them.
+		if (!altPressed && (key.wVirtualKeyCode == VK_ADD || key.wVirtualKeyCode == VK_SUBTRACT))
+			return false;
+
 		if (!ctrlPressed && key.wVirtualKeyCode == VK_MULTIPLY)
 		{
 			ch = L'*';
@@ -817,7 +825,12 @@ extern "C" intptr_t WINAPI GetFindDataW(GetFindDataInfo* findDataInfo)
 		const SourceEntry& entry = state->Entries[state->FilteredIndices[visibleIndex]];
 		items[visibleIndex].FileName = entry.Name.c_str();
 		items[visibleIndex].FileSize = entry.FileSize;
+		// All times are needed: the panel inherits the real panel's sort mode, which may be by creation
+		// or access time. FindFirstFile has no change time, so the write time stands in for it.
+		items[visibleIndex].CreationTime = entry.CreationTime;
+		items[visibleIndex].LastAccessTime = entry.LastAccessTime;
 		items[visibleIndex].LastWriteTime = entry.LastWriteTime;
+		items[visibleIndex].ChangeTime = entry.LastWriteTime;
 		items[visibleIndex].FileAttributes = entry.FileAttributes;
 		if (ownUpdate && state->SelectedNames.count(entry.Name) != 0)
 			items[visibleIndex].Flags |= PPIF_SELECTED;
