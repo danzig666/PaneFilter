@@ -64,6 +64,17 @@ int main()
 	Expect(!Matches(L"report.doc", L"*.txt"), "*.txt does not match .doc");
 	Expect(Matches(L"report.doc", L"r*t.d"), "pattern in the middle");
 
+	// Long names with many accents: NormalizeString's first size estimate is too small for these.
+	const std::wstring longName =
+		L"T4Terv Sáránd Önkormányzata településrendezési eszközök "
+		L"módosítása településtervezési szerződésmódosítás 1. 2026.pdf";
+	Expect(Matches(longName, L"sárá"), "long accented name, accented filter");
+	Expect(Matches(longName, L"sara"), "long accented name, plain filter");
+	Expect(Matches(L"T4Terv Sáránd településtervezési szerződés 2026 három terület.pdf", L"sárá"),
+		"second long accented name");
+	ExpectFold(L"áááááááááááááááááááá",
+		L"aaaaaaaaaaaaaaaaaaaa", "all-accent name folds");
+
 	// Plain substrings.
 	Expect(Matches(L"report.doc", L"port"), "substring");
 	Expect(!Matches(L"report.doc", L"x"), "missing letter");
