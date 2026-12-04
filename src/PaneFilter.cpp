@@ -232,19 +232,24 @@ namespace
 	}
 
 
-	bool GetPanelItemName(HANDLE panel, size_t index, std::wstring& fileName, bool* selected = nullptr)
+	// command is FCTL_GETPANELITEM (index among all items) or FCTL_GETSELECTEDPANELITEM (index among
+	// the selected ones). The buffer is reused between calls to avoid an allocation per item.
+	bool GetPanelItemName(
+		HANDLE panel, size_t index, std::wstring& fileName, bool* selected = nullptr, FILE_CONTROL_COMMANDS command = FCTL_GETPANELITEM)
 	{
-		const intptr_t requiredSize = PsInfo.PanelControl(panel, FCTL_GETPANELITEM, index, nullptr);
+		const intptr_t requiredSize = PsInfo.PanelControl(panel, command, index, nullptr);
 		if (requiredSize <= 0)
 			return false;
 
-		std::vector<unsigned char> buffer(static_cast<size_t>(requiredSize));
+		static std::vector<unsigned char> buffer;
+		if (buffer.size() < static_cast<size_t>(requiredSize))
+			buffer.resize(static_cast<size_t>(requiredSize));
 		FarGetPluginPanelItem panelItemInfo{};
 		panelItemInfo.StructSize = sizeof(panelItemInfo);
 		panelItemInfo.Size = static_cast<size_t>(requiredSize);
 		panelItemInfo.Item = reinterpret_cast<PluginPanelItem*>(buffer.data());
 
-		if (!PsInfo.PanelControl(panel, FCTL_GETPANELITEM, index, &panelItemInfo))
+		if (!PsInfo.PanelControl(panel, command, index, &panelItemInfo))
 			return false;
 
 		if (!panelItemInfo.Item->FileName)
@@ -264,6 +269,28 @@ namespace
 		panelInfo.StructSize = sizeof(panelInfo);
 		if (!PsInfo.PanelControl(panel, FCTL_GETPANELINFO, 0, &panelInfo))
 			return;
+
+		// Fast path for the plugin's own panel: it shows exactly the filtered entries, so asking FAR for
+		// every item (two calls each, on every keystroke) is not needed. Clear the visible names and
+		// add back only the selected items. With nothing selected FAR returns the current item, which
+		// lacks PPIF_SELECTED and is skipped.
+		if (panel != PANEL_ACTIVE && panelInfo.ItemsNumber == state.FilteredIndices.size())
+		{
+			if (!state.SelectedNames.empty())
+			{
+				for (const size_t entryIndex : state.FilteredIndices)
+					state.SelectedNames.erase(state.Entries[entryIndex].Name);
+			}
+
+			for (size_t index = 0; index < panelInfo.SelectedItemsNumber; ++index)
+			{
+				std::wstring fileName;
+				bool selected = false;
+				if (GetPanelItemName(panel, index, fileName, &selected, FCTL_GETSELECTEDPANELITEM) && selected && fileName != L"..")
+					state.SelectedNames.insert(fileName);
+			}
+			return;
+		}
 
 		for (size_t index = 0; index < panelInfo.ItemsNumber; ++index)
 		{
