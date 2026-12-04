@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <algorithm>
+
 
 namespace match {
 
@@ -88,16 +90,27 @@ std::wstring FoldForMatch(const std::wstring& text)
 	CharLowerBuffW(&lower[0], static_cast<DWORD>(lower.size()));
 
 	// Canonical decomposition (NFD) splits accented letters into the base letter plus combining marks.
+	// The size NormalizeString returns for a null buffer is only an estimate and is often too small
+	// for names with many accented letters (e.g. 130 for a name that needs 150). The call then fails
+	// with ERROR_INSUFFICIENT_BUFFER and returns the negated new estimate, so grow and retry.
 	std::wstring decomposed = lower;
-	const int estimate = NormalizeString(NormalizationD, lower.c_str(), static_cast<int>(lower.size()), nullptr, 0);
-	if (estimate > 0)
+	int capacity = NormalizeString(NormalizationD, lower.c_str(), static_cast<int>(lower.size()), nullptr, 0);
+	for (int attempt = 0; capacity > 0 && attempt < 10; ++attempt)
 	{
-		decomposed.assign(static_cast<size_t>(estimate), L'\0');
-		const int size = NormalizeString(NormalizationD, lower.c_str(), static_cast<int>(lower.size()), &decomposed[0], estimate);
+		std::wstring buffer(static_cast<size_t>(capacity), L'\0');
+		const int size = NormalizeString(NormalizationD, lower.c_str(), static_cast<int>(lower.size()), &buffer[0], capacity);
 		if (size > 0)
-			decomposed.resize(static_cast<size_t>(size));
-		else
-			decomposed = lower;
+		{
+			buffer.resize(static_cast<size_t>(size));
+			decomposed = std::move(buffer);
+			break;
+		}
+
+		if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+			break;
+
+		// -size is the new estimate; make sure the buffer grows even if it is not larger.
+		capacity = (std::max)(-size, capacity * 2);
 	}
 
 	std::wstring folded;
