@@ -40,6 +40,9 @@ namespace
 		std::vector<size_t> FilteredIndices;
 		bool ShowHidden;
 		bool SkipRescan;
+		// Set when the panel was filled with items it has not shown before; the recorded selection is
+		// applied to them at the next redraw.
+		bool SelectionPending;
 		// Names selected in the real panel or in the filtered panel. Kept for items the filter hides
 		// and restored in the real panel on exit.
 		std::set<std::wstring> SelectedNames;
@@ -304,6 +307,39 @@ namespace
 			else
 				state.SelectedNames.erase(fileName);
 		}
+	}
+
+	// FAR ignores PPIF_SELECTED in the items a plugin returns and only carries selection over by name
+	// for items the panel already showed. Items that (re)appear, at startup or when the filter gets
+	// shorter, therefore have to be selected explicitly.
+	void ApplySelectionToPanel(const PanelState& state, HANDLE panel)
+	{
+		if (state.SelectedNames.empty())
+			return;
+
+		PanelInfo panelInfo{};
+		panelInfo.StructSize = sizeof(panelInfo);
+		if (!PsInfo.PanelControl(panel, FCTL_GETPANELINFO, 0, &panelInfo))
+			return;
+
+		bool begun = false;
+		for (size_t index = 0; index < panelInfo.ItemsNumber; ++index)
+		{
+			std::wstring fileName;
+			bool selected = false;
+			if (!GetPanelItemName(panel, index, fileName, &selected) || selected || state.SelectedNames.count(fileName) == 0)
+				continue;
+
+			if (!begun)
+			{
+				PsInfo.PanelControl(panel, FCTL_BEGINSELECTION, 0, nullptr);
+				begun = true;
+			}
+			PsInfo.PanelControl(panel, FCTL_SETSELECTION, index, reinterpret_cast<void*>(static_cast<intptr_t>(TRUE)));
+		}
+
+		if (begun)
+			PsInfo.PanelControl(panel, FCTL_ENDSELECTION, 0, nullptr);
 	}
 
 	std::wstring EscapeLuaString(const std::wstring& text)
@@ -573,7 +609,9 @@ namespace
 
 	// Reloads the panel. The cursor goes to preferredName if given, otherwise to the first item
 	// in the panel's sort order (for example the newest file when sorted by time).
-	void RefreshPanel(PanelState& state, HANDLE panel, const std::wstring& preferredName)
+	// mayShowNewItems is false when the filter only got longer: the panel then shows a subset of what it
+	// showed before, FAR keeps the selection of those items itself, and nothing has to be re-applied.
+	void RefreshPanel(PanelState& state, HANDLE panel, const std::wstring& preferredName, bool mayShowNewItems)
 	{
 		SyncSelectionFromPanel(state, panel);
 		RebuildFiltered(state);
@@ -582,6 +620,8 @@ namespace
 		// The entries are already up to date, so the GetFindDataW call triggered here must not rescan the disk.
 		state.SkipRescan = true;
 		PsInfo.PanelControl(panel, FCTL_UPDATEPANEL, 1, nullptr);
+		if (mayShowNewItems)
+			ApplySelectionToPanel(state, panel);
 
 		// FAR sorts the items itself, so the index has to be looked up in the updated panel.
 		PanelRedrawInfo redrawInfo{};
@@ -622,10 +662,11 @@ namespace
 		macroText += L"Panel.Select(0, 0, 0) ";
 		if (!state.SelectedNames.empty())
 		{
-			macroText += L"for _, name in ipairs({";
+			// One call with the names separated by line breaks (mode 2) instead of one call per name.
+			macroText += L"Panel.Select(0, 1, 2, \"";
 			for (const std::wstring& name : state.SelectedNames)
-				macroText += L"\"" + EscapeLuaString(name) + L"\",";
-			macroText += L"}) do Panel.Select(0, 1, 2, name) end ";
+				macroText += EscapeLuaString(name) + L"\\n";
+			macroText += L"\") ";
 		}
 
 		if (open)
@@ -819,6 +860,7 @@ extern "C" HANDLE WINAPI OpenW(const OpenInfo* openInfo)
 
 	// EnumerateDirectory has just filled the entries; the first GetFindDataW call can use them as is.
 	state->SkipRescan = true;
+	state->SelectionPending = !state->SelectedNames.empty();
 	return state;
 }
 
@@ -830,9 +872,6 @@ extern "C" intptr_t WINAPI GetFindDataW(GetFindDataInfo* findDataInfo)
 
 	// FAR asks for fresh data after its own file operations (F5, F6, F8, ...), so rescan unless
 	// the request came from a plain filter change.
-	// Selection flags are only set on the plugin's own updates; after FAR's file operations FAR
-	// manages the selection itself.
-	const bool ownUpdate = state->SkipRescan;
 	if (state->SkipRescan)
 		state->SkipRescan = false;
 	else if ((findDataInfo->OpMode & OPM_FIND) == 0)
@@ -859,8 +898,6 @@ extern "C" intptr_t WINAPI GetFindDataW(GetFindDataInfo* findDataInfo)
 		items[visibleIndex].LastWriteTime = entry.LastWriteTime;
 		items[visibleIndex].ChangeTime = entry.LastWriteTime;
 		items[visibleIndex].FileAttributes = entry.FileAttributes;
-		if (ownUpdate && state->SelectedNames.count(entry.Name) != 0)
-			items[visibleIndex].Flags |= PPIF_SELECTED;
 	}
 
 	findDataInfo->PanelItem = items;
@@ -920,7 +957,7 @@ extern "C" intptr_t WINAPI ProcessPanelInputW(const ProcessPanelInputInfo* proce
 			if (state->FilterText.empty())
 				CloseAndPositionOn(*state, panel, state->CurrentName, false);
 			else
-				RefreshPanel(*state, panel, L"");
+				RefreshPanel(*state, panel, L"", true);
 			return TRUE;
 
 		case VK_DELETE:
@@ -953,7 +990,7 @@ extern "C" intptr_t WINAPI ProcessPanelInputW(const ProcessPanelInputInfo* proce
 	{
 		const std::wstring selectedName = GetCurrentVisibleName(panel);
 		EnumerateDirectory(*state, state->SourceDirectory);
-		RefreshPanel(*state, panel, selectedName);
+		RefreshPanel(*state, panel, selectedName, true);
 		return TRUE;
 	}
 
@@ -964,9 +1001,23 @@ extern "C" intptr_t WINAPI ProcessPanelInputW(const ProcessPanelInputInfo* proce
 		if (HasAnyMatchesForFilter(*state, candidateFilter))
 		{
 			state->FilterText = candidateFilter;
-			RefreshPanel(*state, panel, L"");
+			RefreshPanel(*state, panel, L"", false);
 		}
 		return TRUE;
+	}
+
+	return FALSE;
+}
+
+extern "C" intptr_t WINAPI ProcessPanelEventW(const ProcessPanelEventInfo* eventInfo)
+{
+	PanelState* state = static_cast<PanelState*>(eventInfo->hPanel);
+	// The first redraw comes after FAR has loaded the items, so the selection taken over from the
+	// real panel can be applied before anything is drawn.
+	if (state && eventInfo->Event == FE_REDRAW && state->SelectionPending)
+	{
+		state->SelectionPending = false;
+		ApplySelectionToPanel(*state, eventInfo->hPanel);
 	}
 
 	return FALSE;
