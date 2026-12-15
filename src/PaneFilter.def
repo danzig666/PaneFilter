@@ -7,5 +7,6 @@ EXPORTS
   FreeFindDataW
   GetOpenPanelInfoW
   ProcessPanelInputW
+  ProcessPanelEventW
   SetDirectoryW
   ClosePanelW
