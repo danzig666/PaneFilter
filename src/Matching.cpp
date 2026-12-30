@@ -81,6 +81,28 @@ std::wstring BuildWildcardPattern(const std::wstring& filter)
 
 }
 
+namespace {
+
+// NormalizeString rejects the whole text if it contains half of a surrogate pair: a file name may, and
+// the filter does while an emoji is being typed. Decomposes such text one character at a time.
+std::wstring DecomposeEachChar(const std::wstring& text)
+{
+	std::wstring result;
+	for (const wchar_t ch : text)
+	{
+		wchar_t buffer[32];
+		const int size = (ch >= 0xD800 && ch <= 0xDFFF) ? 0 :
+			 NormalizeString(NormalizationD, &ch, 1, buffer, ARRAYSIZE(buffer));
+		if (size > 0)
+			result.append(buffer, static_cast<size_t>(size));
+		else
+			result.push_back(ch);
+	}
+	return result;
+}
+
+}
+
 std::wstring FoldForMatch(const std::wstring& text)
 {
 	if (text.empty())
@@ -95,6 +117,8 @@ std::wstring FoldForMatch(const std::wstring& text)
 	// with ERROR_INSUFFICIENT_BUFFER and returns the negated new estimate, so grow and retry.
 	std::wstring decomposed = lower;
 	int capacity = NormalizeString(NormalizationD, lower.c_str(), static_cast<int>(lower.size()), nullptr, 0);
+	if (capacity <= 0)
+		decomposed = DecomposeEachChar(lower);
 	for (int attempt = 0; capacity > 0 && attempt < 10; ++attempt)
 	{
 		std::wstring buffer(static_cast<size_t>(capacity), L'\0');
@@ -107,7 +131,10 @@ std::wstring FoldForMatch(const std::wstring& text)
 		}
 
 		if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+		{
+			decomposed = DecomposeEachChar(lower);
 			break;
+		}
 
 		// -size is the new estimate; make sure the buffer grows even if it is not larger.
 		capacity = (std::max)(-size, capacity * 2);

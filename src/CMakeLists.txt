@@ -6,6 +6,8 @@ set(SRC_CPP
     FarApi.hpp
     FarLang.h
     Guids.hpp
+    KeyMap.cpp
+    KeyMap.hpp
     Matching.cpp
     Matching.hpp
     Updater.cpp
@@ -86,7 +88,7 @@ add_library(PaneFilter SHARED ${SRC_FILES})
 target_include_directories(PaneFilter
     PUBLIC ${PROJECT_SOURCE_DIR}/../farsdk/unicode
     )
-target_link_libraries(PaneFilter PRIVATE winhttp bcrypt psapi normaliz)
+target_link_libraries(PaneFilter PRIVATE winhttp bcrypt psapi normaliz imm32)
 
 set_target_properties(PaneFilter PROPERTIES
     CXX_STANDARD 20

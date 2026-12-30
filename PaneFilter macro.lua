@@ -1,7 +1,7 @@
 Macro {
   description="PaneFilter starter";
   area="Shell";
-  key="/.Alt(Shift)?./";
+  key="/.Alt(Shift)?(.|BackSlash)/";
   flags="EmptyCommandLine NoPluginPanels";
   action=function()
     local k = akey(1) or ""
