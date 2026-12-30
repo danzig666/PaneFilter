@@ -16,6 +16,7 @@ After each change of the filter the cursor goes to the first item in the
 panel's sort order, for example the newest file when sorted by time.
 If the filter contains #*# or #?#, wildcard matching is used.
 #Alt+-# also types #*#.
+#Alt# can stay pressed while typing, also for accented letters.
 Characters that would leave the panel empty are ignored.
 
 Selection is kept between the real panel and PaneFilter. Files selected in

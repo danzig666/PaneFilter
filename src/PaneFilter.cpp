@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <imm.h>
 #include <strsafe.h>
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include "FarApi.hpp"
 #include "FarLang.h"
 #include "Guids.hpp"
+#include "KeyMap.hpp"
 #include "Matching.hpp"
 #include "Updater.hpp"
 #include "version.hpp"
@@ -152,13 +154,42 @@ namespace
 		return true;
 	}
 
-	// Parses FAR key names such as "AltA", "RAltShift." or "CtrlAlt*" into a one-character filter.
+	// The last key pressed in the console, before FAR translated it (see KeyMap.hpp).
+	KEY_EVENT_RECORD LastConsoleKey{};
+
+	HKL GetConsoleKeyboardLayout()
+	{
+		// The console window owns the input layout; FAR's own thread layout does not follow layout switches.
+		// The thread of the window's IME window is the one that knows the layout, FAR asks it too.
+		if (const HWND consoleWindow = GetConsoleWindow())
+		{
+			const HWND imeWindow = ImmGetDefaultIMEWnd(consoleWindow);
+			if (const DWORD threadId = GetWindowThreadProcessId(imeWindow ? imeWindow : consoleWindow, nullptr))
+			{
+				if (const HKL layout = GetKeyboardLayout(threadId))
+					return layout;
+			}
+		}
+
+		return GetKeyboardLayout(0);
+	}
+
+	// Filter character for a key pressed with Alt, which FAR reports as farChar. Alt+- types '*'.
+	wchar_t ResolveAltFilterChar(wchar_t farChar, bool shift, const KEY_EVENT_RECORD* raw)
+	{
+		const wchar_t ch = keymap::ResolveAltChar(farChar, shift, raw, GetConsoleKeyboardLayout());
+		return ch == L'-' ? L'*' : ch;
+	}
+
+	// Parses FAR key names such as "AltA", "RAltShift;" or "CtrlAlt*" into a filter. The names are matched
+	// with FAR's own capitalization, so that a typed filter such as "alto" is not taken for a key.
 	bool TryExtractFilterFromKeyDescriptor(const std::wstring& rawText, std::wstring& filter)
 	{
-		static const wchar_t* const Modifiers[] = {L"lalt", L"ralt", L"alt", L"lctrl", L"rctrl", L"ctrl", L"shift"};
+		static const wchar_t* const Modifiers[] = {L"LAlt", L"RAlt", L"Alt", L"LCtrl", L"RCtrl", L"Ctrl", L"Shift"};
 
-		std::wstring text = NormalizeFilterText(rawText);
+		std::wstring text = TrimWhitespace(rawText);
 		bool hasModifier = false;
+		bool hasShift = false;
 		for (bool stripped = true; stripped;)
 		{
 			stripped = false;
@@ -166,6 +197,7 @@ namespace
 			{
 				if (StripPrefix(text, modifier))
 				{
+					hasShift = hasShift || modifier == Modifiers[ARRAYSIZE(Modifiers) - 1];
 					stripped = hasModifier = true;
 					break;
 				}
@@ -175,11 +207,25 @@ namespace
 		if (!hasModifier || text.empty())
 			return false;
 
-		if (text.size() != 1 && !match::ContainsWildcardChars(text))
+		// The only punctuation key FAR names with a word.
+		if (text == L"BackSlash")
+			text = L"\\";
+
+		if (text.size() == 1)
+		{
+			// FAR writes the letters of key names in upper case.
+			if (text[0] >= L'a' && text[0] <= L'z')
+				return false;
+
+			// The key that started the macro does not reach ProcessConsoleInputW, so there is no raw event.
+			if (text[0] != L'*' && text[0] != L'?')
+				text[0] = ResolveAltFilterChar(text[0], hasShift, nullptr);
+		}
+		else if (!match::ContainsWildcardChars(text))
 			return false;
 
-		filter = text;
-		return true;
+		filter = NormalizeFilterText(text);
+		return !filter.empty();
 	}
 
 	std::wstring ParseStartupText(const std::wstring& rawText)
@@ -340,6 +386,15 @@ namespace
 
 		if (begun)
 			PsInfo.PanelControl(panel, FCTL_ENDSELECTION, 0, nullptr);
+	}
+
+	void ApplyPendingSelection(PanelState& state, HANDLE panel)
+	{
+		if (!state.SelectionPending)
+			return;
+
+		state.SelectionPending = false;
+		ApplySelectionToPanel(state, panel);
 	}
 
 	std::wstring EscapeLuaString(const std::wstring& text)
@@ -689,47 +744,11 @@ namespace
 		return nullptr;
 	}
 
-	HKL GetConsoleKeyboardLayout()
-	{
-		// The console window owns the input layout; FAR's own thread layout does not follow layout switches.
-		if (const HWND consoleWindow = GetConsoleWindow())
-		{
-			if (const DWORD threadId = GetWindowThreadProcessId(consoleWindow, nullptr))
-				return GetKeyboardLayout(threadId);
-		}
-
-		return GetKeyboardLayout(0);
-	}
-
-	bool TranslateKey(const KEY_EVENT_RECORD& key, const BYTE* keyboardState, wchar_t& ch)
-	{
-		// Bit 2: do not change the keyboard state (keeps pending dead keys intact, Windows 10 1607+).
-		const UINT ToUnicodeNoStateChange = 0x4;
-
-		wchar_t translated[8]{};
-		const int translatedCount = ToUnicodeEx(
-			key.wVirtualKeyCode,
-			key.wVirtualScanCode,
-			keyboardState,
-			translated,
-			ARRAYSIZE(translated),
-			ToUnicodeNoStateChange,
-			GetConsoleKeyboardLayout());
-
-		if (translatedCount > 0 && translated[0] >= VK_SPACE && translated[0] != 0x7F)
-		{
-			ch = translated[0];
-			return true;
-		}
-
-		return false;
-	}
-
 	bool ExtractInputChar(const KEY_EVENT_RECORD& key, wchar_t& ch)
 	{
 		const bool ctrlPressed = (key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
 		const bool altPressed = (key.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
-		const bool altGrPressed = ctrlPressed && altPressed;
+		const bool shiftPressed = (key.dwControlKeyState & SHIFT_PRESSED) != 0;
 
 		// Gray + and - are left to FAR, which selects and deselects groups of files with them.
 		if (!altPressed && (key.wVirtualKeyCode == VK_ADD || key.wVirtualKeyCode == VK_SUBTRACT))
@@ -741,45 +760,19 @@ namespace
 			return true;
 		}
 
-		// Alt+- (or AltGr+- on layouts such as Hungarian) types '*'.
-		if (altPressed && key.wVirtualKeyCode == VK_OEM_MINUS)
-		{
-			ch = L'*';
-			return true;
-		}
-
-		if (key.uChar.UnicodeChar == 0)
-		{
-			if (ctrlPressed && !altGrPressed)
-				return false;
-
-			BYTE keyboardState[256]{};
-			if (key.dwControlKeyState & SHIFT_PRESSED)
-				keyboardState[VK_SHIFT] = 0x80;
-
-			if (TranslateKey(key, keyboardState, ch))
-				return true;
-
-			if (altPressed)
-			{
-				keyboardState[VK_MENU] = 0x80;
-				if (ctrlPressed)
-					keyboardState[VK_CONTROL] = 0x80;
-
-				if (TranslateKey(key, keyboardState, ch))
-					return true;
-			}
-
-			return false;
-		}
-
-		if (ctrlPressed && !altGrPressed)
+		if (ctrlPressed && !altPressed)
 			return false;
 
-		if (key.uChar.UnicodeChar < VK_SPACE || key.uChar.UnicodeChar == 0x7F)
+		wchar_t typed = key.uChar.UnicodeChar;
+		if (typed == 0)
+			typed = keymap::CharForKey(key.wVirtualKeyCode, key.wVirtualScanCode, shiftPressed, GetConsoleKeyboardLayout());
+		else if (altPressed)
+			typed = ResolveAltFilterChar(typed, shiftPressed, &LastConsoleKey);
+
+		if (typed < VK_SPACE || typed == 0x7F)
 			return false;
 
-		ch = key.uChar.UnicodeChar;
+		ch = typed;
 		return true;
 	}
 }
@@ -942,6 +935,9 @@ extern "C" intptr_t WINAPI ProcessPanelInputW(const ProcessPanelInputInfo* proce
 	const bool shiftPressed = (key.dwControlKeyState & SHIFT_PRESSED) != 0;
 	const bool noModifiers = !ctrlPressed && !altPressed && !shiftPressed;
 
+	// A key can arrive before the first redraw; without this it would see the panel's items unselected.
+	ApplyPendingSelection(*state, panel);
+
 	if (noModifiers)
 	{
 		switch (key.wVirtualKeyCode)
@@ -952,7 +948,13 @@ extern "C" intptr_t WINAPI ProcessPanelInputW(const ProcessPanelInputInfo* proce
 
 		case VK_BACK:
 			if (!state->FilterText.empty())
+			{
+				// A character outside the BMP, such as an emoji, takes two elements.
+				const wchar_t removed = state->FilterText.back();
 				state->FilterText.pop_back();
+				if (IS_LOW_SURROGATE(removed) && !state->FilterText.empty() && IS_HIGH_SURROGATE(state->FilterText.back()))
+					state->FilterText.pop_back();
+			}
 
 			if (state->FilterText.empty())
 				CloseAndPositionOn(*state, panel, state->CurrentName, false);
@@ -1014,13 +1016,19 @@ extern "C" intptr_t WINAPI ProcessPanelEventW(const ProcessPanelEventInfo* event
 	PanelState* state = static_cast<PanelState*>(eventInfo->hPanel);
 	// The first redraw comes after FAR has loaded the items, so the selection taken over from the
 	// real panel can be applied before anything is drawn.
-	if (state && eventInfo->Event == FE_REDRAW && state->SelectionPending)
-	{
-		state->SelectionPending = false;
-		ApplySelectionToPanel(*state, eventInfo->hPanel);
-	}
+	if (state && eventInfo->Event == FE_REDRAW)
+		ApplyPendingSelection(*state, eventInfo->hPanel);
 
 	return FALSE;
+}
+
+extern "C" intptr_t WINAPI ProcessConsoleInputW(ProcessConsoleInputInfo* inputInfo)
+{
+	// Only looks: ProcessPanelInputW gets punctuation keys pressed with Alt under their US names.
+	if (inputInfo->Rec.EventType == KEY_EVENT && inputInfo->Rec.Event.KeyEvent.bKeyDown)
+		LastConsoleKey = inputInfo->Rec.Event.KeyEvent;
+
+	return 0;
 }
 
 extern "C" intptr_t WINAPI SetDirectoryW(const SetDirectoryInfo* setDirectoryInfo)

@@ -13,7 +13,10 @@ Installation
    rights, which lets the plugin update itself. `%FARHOME%\Plugins` works
    too, but then updates have to be installed by hand.
 2. Copy `PaneFilter macro.lua` to `%APPDATA%\Far Manager\Profile\Macros\scripts`
-   to start PaneFilter by pressing `Alt+<letter>` in a file panel.
+   to start PaneFilter by pressing `Alt+<letter>` in a file panel. The updater
+   does not replace this file; copy it again after updating from 1.2.3 or older
+   to be able to start with the key FAR calls `AltBackSlash` (`ű` and `í` on a
+   Hungarian keyboard).
 
 Features
 --------
@@ -24,6 +27,8 @@ Features
 - Filters live inside a FAR file panel.
 - Supports substring matching and `*` / `?` wildcard matching, ignoring case
   and accents (`e` finds `é`, `o` finds `ő`, `l` finds `ł`).
+- `Alt` can stay pressed while typing the filter. Accented letters and other
+  characters are those of the current keyboard layout.
 - After each change of the filter the cursor goes to the first item in the
   panel's sort order, e.g. the newest file when the panel is sorted by time.
 - Shows file name, size, and modified date/time in the panel columns.

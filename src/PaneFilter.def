@@ -8,5 +8,6 @@ EXPORTS
   GetOpenPanelInfoW
   ProcessPanelInputW
   ProcessPanelEventW
+  ProcessConsoleInputW
   SetDirectoryW
   ClosePanelW

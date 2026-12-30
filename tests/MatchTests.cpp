@@ -1,8 +1,9 @@
-// Unit tests for src/Matching.cpp. Built with -DPANEFILTER_BUILD_TESTS=ON and run in CI.
+// Unit tests for src/Matching.cpp and src/KeyMap.cpp. Built with -DPANEFILTER_BUILD_TESTS=ON and run in CI.
 
 #include <cstdio>
 #include <string>
 
+#include "KeyMap.hpp"
 #include "Matching.hpp"
 
 namespace {
@@ -36,10 +37,73 @@ bool Matches(const std::wstring& name, const std::wstring& filter)
 	return match::MatchesFolded(match::FoldForMatch(name), match::FoldForMatch(filter));
 }
 
+KEY_EVENT_RECORD RawKey(WORD virtualKey, WORD scanCode, wchar_t ch, DWORD state = LEFT_ALT_PRESSED)
+{
+	KEY_EVENT_RECORD key{};
+	key.bKeyDown = TRUE;
+	key.wVirtualKeyCode = virtualKey;
+	key.wVirtualScanCode = scanCode;
+	key.uChar.UnicodeChar = ch;
+	key.dwControlKeyState = state;
+	return key;
+}
+
+void ExpectChar(wchar_t actual, wchar_t expected, const char* what)
+{
+	if (actual != expected)
+	{
+		std::printf("FAILED: %s, got %04X\n", what, static_cast<unsigned>(actual));
+		++failures;
+	}
+}
+
+void TestAltKeys()
+{
+	const HKL hu = LoadKeyboardLayoutW(L"0000040E", KLF_NOTELLSHELL);
+	const HKL us = LoadKeyboardLayoutW(L"00000409", KLF_NOTELLSHELL);
+	Expect(hu && LOWORD(hu) == 0x040E, "Hungarian layout loads");
+	Expect(us && LOWORD(us) == 0x0409, "US layout loads");
+
+	// With the raw console event, which already has the character.
+	KEY_EVENT_RECORD raw = RawKey(VK_OEM_1, 39, L'\u00E9');
+	ExpectChar(keymap::ResolveAltChar(L';', false, &raw, hu), L'\u00E9', "Alt+e-acute, raw event");
+	raw = RawKey(VK_OEM_102, 86, L'\u00ED');
+	ExpectChar(keymap::ResolveAltChar(L'\\', false, &raw, hu), L'\u00ED', "Alt+i-acute, raw event");
+	raw = RawKey(VK_OEM_5, 43, L'\u0171');
+	ExpectChar(keymap::ResolveAltChar(L'\\', false, &raw, hu), L'\u0171', "Alt+u-double-acute, raw event");
+	raw = RawKey(VK_OEM_1, 39, 0);
+	ExpectChar(keymap::ResolveAltChar(L';', false, &raw, hu), L'\u00E9', "raw event without a character");
+	raw = RawKey('M', 50, L'm');
+	ExpectChar(keymap::ResolveAltChar(L'M', false, &raw, hu), L'm', "Alt+M, raw event");
+	// An event of another key is not used.
+	ExpectChar(keymap::ResolveAltChar(L';', false, &raw, hu), L'\u00E9', "stale raw event");
+
+	// Without it. FAR adds Shift to Alt+' because a Hungarian keyboard types ' with Shift+1.
+	ExpectChar(keymap::ResolveAltChar(L';', false, nullptr, hu), L'\u00E9', "Alt+e-acute");
+	ExpectChar(keymap::ResolveAltChar(L'"', true, nullptr, hu), L'\u00E1', "Alt+a-acute");
+	ExpectChar(keymap::ResolveAltChar(L'[', false, nullptr, hu), L'\u0151', "Alt+o-double-acute");
+	ExpectChar(keymap::ResolveAltChar(L']', false, nullptr, hu), L'\u00FA', "Alt+u-acute");
+	ExpectChar(keymap::ResolveAltChar(L'-', false, nullptr, hu), L'\u00FC', "Alt+u-umlaut");
+	ExpectChar(keymap::ResolveAltChar(L'+', true, nullptr, hu), L'\u00F3', "Alt+o-acute");
+	ExpectChar(keymap::ResolveAltChar(L'?', true, nullptr, hu), L'-', "Alt+minus on a Hungarian keyboard");
+	ExpectChar(keymap::ResolveAltChar(L'\u00F6', false, nullptr, hu), L'\u00F6', "Alt+o-umlaut is passed through");
+	ExpectChar(keymap::ResolveAltChar(L'A', false, nullptr, hu), L'A', "Alt+A");
+	ExpectChar(keymap::ResolveAltChar(L'5', false, nullptr, hu), L'5', "Alt+5");
+	ExpectChar(keymap::ResolveAltChar(L'-', false, nullptr, us), L'-', "Alt+minus on a US keyboard");
+	ExpectChar(keymap::ResolveAltChar(L';', false, nullptr, us), L';', "Alt+; on a US keyboard");
+	ExpectChar(keymap::ResolveAltChar(L'_', true, nullptr, us), L'_', "Alt+Shift+minus on a US keyboard");
+}
+
 }
 
 int main()
 {
+	TestAltKeys();
+
+	// Half of an emoji after an accented letter, as while typing it.
+	Expect(Matches(L"\u00E9\xD83D\xDE00.txt", L"\u00E9\xD83D"), "accent and half a surrogate pair");
+	Expect(Matches(L"\u00E9\xD83D\xDE00.txt", L"\u00E9\xD83D\xDE00"), "accent and emoji");
+
 	// Folding.
 	ExpectFold(L"\u00C1rv\u00EDzt\u0171r\u0151", L"arvizturo", "Arvizturo folds");
 	ExpectFold(L"\u0141\u00F3d\u017A", L"lodz", "Lodz folds");
